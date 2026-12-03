@@ -4,12 +4,14 @@ import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING
 
+from dagster_shared.record import copy, record
+
 import dagster._check as check
 from dagster import DagsterEventType
 from dagster._core.definitions.metadata import MetadataValue
 from dagster._core.events import EngineEventData
 from dagster._core.instance import DagsterInstance
-from dagster._core.storage.dagster_run import DagsterRunStatus, RunRecord, RunsFilter
+from dagster._core.storage.dagster_run import DagsterRun, DagsterRunStatus, RunRecord, RunsFilter
 from dagster._core.workspace.context import IWorkspaceProcessContext
 from dagster._daemon.auto_run_reexecution.auto_run_reexecution import (
     consume_new_runs_for_automatic_reexecution,
@@ -28,10 +30,31 @@ DAGSTER_EVENT_TYPES = [DagsterEventType.RUN_FAILURE, DagsterEventType.RUN_SUCCES
 
 # The run worker stores a RUN_FAILURE event before it updates the run status to FAILURE. The daemon
 # waits at most this long for the run status to be updated before handling the run anyway, so that
-# a run that never reaches FAILURE cannot block the handling of later RUN_FAILURE events.
-_MAX_WAIT_FOR_RUN_FAILURE_STATUS_SECONDS = int(
-    os.environ.get("DAGSTER_EVENT_LOG_CONSUMER_DAEMON_MAX_WAIT_FOR_RUN_FAILURE_STATUS_SECONDS", "5")
+# a run that never reaches FAILURE cannot block the handling of later RUN_FAILURE events. This is
+# only an emergency brake: normally the status is updated within milliseconds.
+#
+# The wait is measured from when the daemon first sees the event, using only the daemon's own clock,
+# so the daemon always checks the run status again at least once (on its next iteration), however
+# small the value. 0 disables the wait.
+_MAX_WAIT_FOR_RUN_FAILURE_STATUS_SECONDS_ENV_VAR = (
+    "DAGSTER_EVENT_LOG_CONSUMER_DAEMON_MAX_WAIT_FOR_RUN_FAILURE_STATUS_SECONDS"
 )
+_MAX_WAIT_FOR_RUN_FAILURE_STATUS_SECONDS = float(
+    os.environ.get(_MAX_WAIT_FOR_RUN_FAILURE_STATUS_SECONDS_ENV_VAR, "30")
+)
+
+
+@record
+class _WaitingForRunFailureStatus:
+    """The RUN_FAILURE event the daemon is holding back until the run status is FAILURE."""
+
+    storage_id: int
+    run_id: str
+    first_seen_timestamp: float
+    # number of daemon iterations in which the event was held back
+    iterations: int
+    # most later RUN_FAILURE events fetched in one iteration and held back along with this one
+    later_events_held_back: int
 
 
 class EventLogConsumerDaemon(IntervalDaemon):
@@ -42,6 +65,8 @@ class EventLogConsumerDaemon(IntervalDaemon):
     ):
         super().__init__(interval_seconds=interval_seconds)
         self._event_log_fetch_limit = event_log_fetch_limit
+        # Only kept in memory: after a restart the wait starts again, which only delays the event.
+        self._waiting_for_run_failure_status: _WaitingForRunFailureStatus | None = None
 
     @classmethod
     def daemon_type(cls) -> str:
@@ -86,8 +111,8 @@ class EventLogConsumerDaemon(IntervalDaemon):
             )
 
             if event_type == DagsterEventType.RUN_FAILURE:
-                events_by_log_id_for_type = _get_run_failure_events_ready_to_handle(
-                    instance, events_by_log_id_for_type, self._logger
+                events_by_log_id_for_type = self._get_run_failure_events_ready_to_handle(
+                    instance, events_by_log_id_for_type
                 )
 
             events.extend(events_by_log_id_for_type.values())
@@ -116,61 +141,186 @@ class EventLogConsumerDaemon(IntervalDaemon):
         # persist cursors now that we've processed all the events through the handlers
         _persist_cursors(instance, new_cursors)
 
+    def _get_run_failure_events_ready_to_handle(
+        self,
+        instance: DagsterInstance,
+        events_by_log_id: Mapping[int, "EventLogEntry"],
+    ) -> Mapping[int, "EventLogEntry"]:
+        """Return the RUN_FAILURE events up to (excluding) the first one whose run status has not
+        been updated to FAILURE yet.
 
-def _get_run_failure_events_ready_to_handle(
-    instance: DagsterInstance,
-    events_by_log_id: Mapping[int, "EventLogEntry"],
-    logger: logging.Logger,
-) -> Mapping[int, "EventLogEntry"]:
-    """Return the RUN_FAILURE events up to (excluding) the first one whose run status has not been
-    updated to FAILURE yet.
+        The run worker stores the RUN_FAILURE event before it updates the run status and adds the
+        WILL_RETRY_TAG. A run read in between looks like it was not failed and would be skipped,
+        while the cursor moves past its event, so it would never be retried. Stopping at that event
+        keeps the cursor before it, so the run is handled in a later iteration.
 
-    The run worker stores the RUN_FAILURE event before it updates the run status and adds the
-    WILL_RETRY_TAG. A run read in between looks like it was not failed and would be skipped, while
-    the cursor moves past its event, so it would never be retried. Stopping at that event keeps the
-    cursor before it, so the run is handled in a later iteration.
-    """
-    if not events_by_log_id:
-        return events_by_log_id
+        Since processing stops at the first such event, the daemon waits on at most one event at a
+        time. The wait is measured from when the daemon first sees that event, not from the event's
+        timestamp, so that neither a lagging daemon nor clock skew between the host that wrote the
+        event and the daemon host shortens it.
+        """
+        if not events_by_log_id:
+            return events_by_log_id
 
-    run_ids = list({event.run_id for event in events_by_log_id.values()})
-    run_by_id = {
-        record.dagster_run.run_id: record.dagster_run
-        for record in instance.get_run_records(filters=RunsFilter(run_ids=run_ids))
-    }
-    now = get_current_timestamp()
+        run_ids = list({event.run_id for event in events_by_log_id.values()})
+        run_by_id = {
+            record.dagster_run.run_id: record.dagster_run
+            for record in instance.get_run_records(filters=RunsFilter(run_ids=run_ids))
+        }
+        now = get_current_timestamp()
 
-    ready_events_by_log_id: dict[int, EventLogEntry] = {}
-    for storage_id in sorted(events_by_log_id.keys()):
-        event = events_by_log_id[storage_id]
-        run = run_by_id.get(event.run_id)
-        if run is not None and run.status != DagsterRunStatus.FAILURE:
-            waited_seconds = now - event.timestamp
-            if waited_seconds < _MAX_WAIT_FOR_RUN_FAILURE_STATUS_SECONDS:
-                logger.info(
-                    f"Run {run.run_id} has a run failure event, but its status is still"
-                    f" {run.status.value}. Waiting for the status to be updated before handling it."
+        ready_events_by_log_id: dict[int, EventLogEntry] = {}
+        sorted_storage_ids = sorted(events_by_log_id.keys())
+        for index, storage_id in enumerate(sorted_storage_ids):
+            event = events_by_log_id[storage_id]
+            run = run_by_id.get(event.run_id)
+            waiting = self._waiting_for_run_failure_status
+            if waiting is not None and waiting.storage_id != storage_id:
+                waiting = None
+
+            if run is not None and run.status != DagsterRunStatus.FAILURE:
+                if waiting is None:
+                    waiting = _WaitingForRunFailureStatus(
+                        storage_id=storage_id,
+                        run_id=run.run_id,
+                        first_seen_timestamp=now,
+                        iterations=0,
+                        later_events_held_back=0,
+                    )
+                waited_seconds = now - waiting.first_seen_timestamp
+                if waited_seconds < _MAX_WAIT_FOR_RUN_FAILURE_STATUS_SECONDS:
+                    held_back = len(sorted_storage_ids) - index - 1
+                    waiting = copy(
+                        waiting,
+                        iterations=waiting.iterations + 1,
+                        later_events_held_back=max(waiting.later_events_held_back, held_back),
+                    )
+                    self._waiting_for_run_failure_status = waiting
+                    self._logger.info(
+                        f"Run {run.run_id} has a run failure event (storage id {storage_id}), but"
+                        f" its status is still {run.status.value}. Waiting for the status to be"
+                        f" updated (iteration {waiting.iterations}, waited"
+                        f" {waited_seconds:.1f} of at most"
+                        f" {_MAX_WAIT_FOR_RUN_FAILURE_STATUS_SECONDS:g} seconds). Holding back"
+                        f" {held_back} later run failure event(s) fetched in this iteration."
+                    )
+                    break
+                self._report_run_failure_status_wait_expired(
+                    instance, run, event, storage_id, waiting, waited_seconds, now
                 )
-                break
-            message = (
-                f"Run has a run failure event, but its status is still {run.status.value} after"
-                f" {_MAX_WAIT_FOR_RUN_FAILURE_STATUS_SECONDS} seconds. Handling it anyway."
-            )
-            logger.warning(f"Run {run.run_id}: {message}")
-            instance.report_engine_event(
-                message,
-                run,
-                engine_event_data=EngineEventData(
-                    {
-                        "run status": MetadataValue.text(run.status.value),
-                        "waited seconds": MetadataValue.float(waited_seconds),
-                        "run failure event storage id": MetadataValue.int(storage_id),
-                    }
-                ),
-            )
-        ready_events_by_log_id[storage_id] = event
+            elif waiting is not None:
+                self._report_run_failure_status_wait_succeeded(
+                    instance, run, storage_id, waiting, now
+                )
 
-    return ready_events_by_log_id
+            if waiting is not None:
+                self._waiting_for_run_failure_status = None
+            ready_events_by_log_id[storage_id] = event
+
+        return ready_events_by_log_id
+
+    def _report_run_failure_status_wait_expired(
+        self,
+        instance: DagsterInstance,
+        run: DagsterRun,
+        event: "EventLogEntry",
+        storage_id: int,
+        waiting: _WaitingForRunFailureStatus,
+        waited_seconds: float,
+        now: float,
+    ) -> None:
+        """The worst case: the daemon waited, but the run status was not updated in time, so the
+        run is handled anyway and will most likely not be retried even if it should be.
+        """
+        message = (
+            f"Run has a run failure event, but its status is still {run.status.value} after the"
+            f" EventLogConsumerDaemon held the event back for {waited_seconds:.1f} seconds over"
+            f" {waiting.iterations} iteration(s) (at most"
+            f" {_MAX_WAIT_FOR_RUN_FAILURE_STATUS_SECONDS:g} seconds, set via"
+            f" {_MAX_WAIT_FOR_RUN_FAILURE_STATUS_SECONDS_ENV_VAR}). Handling it anyway."
+            f"{_held_back_sentence(waiting)}"
+        )
+        self._logger.warning(f"Run {run.run_id}: {message}")
+        instance.report_engine_event(
+            message,
+            run,
+            engine_event_data=EngineEventData(
+                {
+                    "run status": MetadataValue.text(run.status.value),
+                    "waited seconds": MetadataValue.float(waited_seconds),
+                    "daemon iterations waited": MetadataValue.int(waiting.iterations),
+                    "max wait seconds": MetadataValue.float(
+                        _MAX_WAIT_FOR_RUN_FAILURE_STATUS_SECONDS
+                    ),
+                    "max wait env var": MetadataValue.text(
+                        _MAX_WAIT_FOR_RUN_FAILURE_STATUS_SECONDS_ENV_VAR
+                    ),
+                    "later run failure events held back": MetadataValue.int(
+                        waiting.later_events_held_back
+                    ),
+                    "run failure event storage id": MetadataValue.int(storage_id),
+                    # measured against the clock of the host that wrote the event
+                    "run failure event age seconds": MetadataValue.float(now - event.timestamp),
+                }
+            ),
+        )
+
+    def _report_run_failure_status_wait_succeeded(
+        self,
+        instance: DagsterInstance,
+        run: DagsterRun | None,
+        storage_id: int,
+        waiting: _WaitingForRunFailureStatus,
+        now: float,
+    ) -> None:
+        """The run status was updated while the daemon held the event back, so the run is handled
+        with its final status and tags. Without waiting, its retry could have been skipped.
+
+        After a single iteration this is the expected behavior of the wait (the daemon read the
+        event in the few milliseconds before the status update), so it is only logged by the
+        daemon. Waiting longer is unusual and delays the retry noticeably, so it is also reported
+        to the run.
+        """
+        waited_seconds = now - waiting.first_seen_timestamp
+        if run is None:
+            self._logger.info(
+                f"Run {waiting.run_id} was deleted while its run failure event (storage id"
+                f" {storage_id}) was held back for {waited_seconds:.1f} seconds over"
+                f" {waiting.iterations} iteration(s)."
+            )
+            return
+
+        message = (
+            f"Run status was updated to {run.status.value} after the EventLogConsumerDaemon held"
+            f" the run failure event back for {waited_seconds:.1f} seconds over"
+            f" {waiting.iterations} iteration(s). Without waiting, the automatic retry of this run"
+            f" could have been skipped.{_held_back_sentence(waiting)}"
+        )
+        if waiting.iterations <= 1:
+            self._logger.info(f"Run {run.run_id}: {message}")
+            return
+
+        self._logger.warning(f"Run {run.run_id}: {message}")
+        instance.report_engine_event(
+            message,
+            run,
+            engine_event_data=EngineEventData(
+                {
+                    "waited seconds": MetadataValue.float(waited_seconds),
+                    "daemon iterations waited": MetadataValue.int(waiting.iterations),
+                    "later run failure events held back": MetadataValue.int(
+                        waiting.later_events_held_back
+                    ),
+                    "run failure event storage id": MetadataValue.int(storage_id),
+                }
+            ),
+        )
+
+
+def _held_back_sentence(waiting: _WaitingForRunFailureStatus) -> str:
+    if not waiting.later_events_held_back:
+        return ""
+    return f" {waiting.later_events_held_back} later run failure event(s) were held back as well."
 
 
 def _create_cursor_key(event_type: DagsterEventType) -> str:
